@@ -334,11 +334,9 @@
 
   /* ---------- particle generation ---------- */
   var isMobile = Math.min(window.innerWidth, window.innerHeight) < 620;
-  var lowEnd = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
-  /* 100,000 fine stardust points on capable devices (desktop and modern
-     phones alike); weaker hardware starts lower and the frame loop can
-     still trim further if it struggles, so it never drops frames */
-  var N = lowEnd ? (isMobile ? 68000 : 86000) : 100000;
+  /* 100,000 fine stardust points on every device by default, phones
+     included; the frame loop only trims under severe sustained jank */
+  var N = 100000;
 
   var treePos = new Float32Array(N * 3);
   var scatterPos = new Float32Array(N * 3);
@@ -597,9 +595,18 @@
   colorFrom.set(colors); colorTo.set(colors);
 
   /* ---------- WebGL ---------- */
-  var gl = glCanvas.getContext("webgl", { alpha: true, antialias: false, depth: false, stencil: false })
-        || glCanvas.getContext("experimental-webgl");
+  var glAttrs = {
+    alpha: true, antialias: false, depth: false, stencil: false,
+    premultipliedAlpha: true, preserveDrawingBuffer: false,
+    powerPreference: "high-performance", failIfMajorPerformanceCaveat: false
+  };
+  var gl = null;
+  try {
+    gl = glCanvas.getContext("webgl", glAttrs)
+      || glCanvas.getContext("experimental-webgl", glAttrs);
+  } catch (err) { gl = null; }
   var VERT = [
+    "precision highp float;",
     "attribute vec3 aTree;",
     "attribute vec3 aScatter;",
     "attribute vec3 aColor;",
@@ -628,7 +635,9 @@
     "  vec3 pos = mix(aScatter, aTree, p);",
     "  float swirl = (1.0 - p) * (2.2 + aSeed * 2.4);",
     "  float cs = cos(swirl); float sn = sin(swirl);",
-    "  pos.xz = mat2(cs, -sn, sn, cs) * pos.xz;",
+    "  float tx = cs * pos.x + sn * pos.z;",
+    "  pos.z = -sn * pos.x + cs * pos.z;",
+    "  pos.x = tx;",
     "  float arc = sin(p * 3.14159);",
     "  pos.y += arc * (0.25 + aSeed * 0.55) * step(0.5, aKind + 0.5) * (1.0 - step(4.5, aKind));",
     "  pos.x += sin(uTime * 0.7 + aTree.y * 1.3 + aSeed * 6.28) * 0.018 * p;",
@@ -640,9 +649,13 @@
     "    pos.y += 0.022 * sin(uTime * 1.7);",
     "  }",
     "  float cy = cos(uRotY); float sy = sin(uRotY);",
-    "  pos.xz = mat2(cy, -sy, sy, cy) * pos.xz;",
+    "  tx = cy * pos.x + sy * pos.z;",
+    "  pos.z = -sy * pos.x + cy * pos.z;",
+    "  pos.x = tx;",
     "  float cx = cos(uRotX); float sx = sin(uRotX);",
-    "  pos.yz = mat2(cx, -sx, sx, cx) * pos.yz;",
+    "  float ty = cx * pos.y + sx * pos.z;",
+    "  pos.z = -sx * pos.y + cx * pos.z;",
+    "  pos.y = ty;",
     "  float persp = uDist / max(uDist - pos.z, 1.5);",
     "  vec2 clip = vec2(pos.x * uFit / uAspect, pos.y * uFit + uOffsetY) * persp;",
     "  gl_Position = vec4(clip, 0.0, 1.0);",
@@ -671,22 +684,30 @@
     "}"
   ].join("\n");
   var FRAG = [
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH",
+    "precision highp float;",
+    "#else",
     "precision mediump float;",
+    "#endif",
     "varying vec3 vColor;",
     "varying float vAlpha;",
     "varying float vGlow;",
     "void main() {",
     "  vec2 uv = gl_PointCoord - 0.5;",
     "  float d = length(uv);",
-    /* a tight bright core inside a soft halo; ribbon and star points",
-       whose vGlow is higher, bloom wider than the fine foliage dust */
-    "  float halo = pow(smoothstep(0.5, 0.0, d), 1.7) * 0.58 * vGlow;",
-    "  float core = smoothstep(0.17, 0.0, d) * 0.68;",
+    "  if (d > 0.5) discard;",
+    /* a tight bright core inside a soft halo; ribbon and star points,
+       whose vGlow is higher, bloom wider than the fine foliage dust.
+       smoothstep edges stay in ascending order: reversed edges are
+       undefined in GLSL and iOS drivers may return 0 (invisible tree) */
+    "  float fall = 1.0 - smoothstep(0.0, 0.5, d);",
+    "  float halo = pow(fall, 1.7) * 0.58 * vGlow;",
+    "  float core = (1.0 - smoothstep(0.0, 0.17, d)) * 0.68;",
     "  gl_FragColor = vec4(vColor, (halo + core) * vAlpha);",
     "}"
   ].join("\n");
 
-  var prog = null, uni = {}, colorBuffer = null, drawCount = N;
+  var prog = null, uni = {}, colorBuffer = null, drawCount = N, glReady = false;
   function showCount() {
     if (countEl) countEl.textContent = drawCount.toLocaleString("en-US") + " 颗粒子";
   }
@@ -694,6 +715,7 @@
   function compile(type, src) {
     var sh = gl.createShader(type);
     gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) { gl.deleteShader(sh); return null; }
     return sh;
   }
   function makeBuffer(data, itemSize, name) {
@@ -705,11 +727,17 @@
     gl.vertexAttribPointer(loc, itemSize, gl.FLOAT, false, 0, 0);
     return buf;
   }
-  if (gl) {
+  function initGL() {
+    glReady = false;
+    if (!gl) return false;
+    var vs = compile(gl.VERTEX_SHADER, VERT);
+    var fs = compile(gl.FRAGMENT_SHADER, FRAG);
+    if (!vs || !fs) return false;
     prog = gl.createProgram();
-    gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
-    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
     gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
     gl.useProgram(prog);
     makeBuffer(treePos, 3, "aTree");
     makeBuffer(scatterPos, 3, "aScatter");
@@ -723,6 +751,81 @@
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
     gl.disable(gl.DEPTH_TEST);
     gl.clearColor(0, 0, 0, 0);
+    if (glCanvas.width) gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    glReady = true;
+    return true;
+  }
+  initGL();
+
+  /* If WebGL is unavailable or its shaders fail (some in-app browsers),
+     draw the same particles on a 2D canvas instead of a black centre.
+     iOS may also drop the GL context under memory pressure; rebuild
+     the program and buffers when it comes back. */
+  var fallbackCanvas = null, fallbackCtx = null, fallbackColors = null;
+  function buildFallbackColors() {
+    fallbackColors = new Array(N);
+    for (var k = 0; k < N; k++) {
+      var r = clamp(Math.round(colors[k * 3] * 255), 0, 255);
+      var g = clamp(Math.round(colors[k * 3 + 1] * 255), 0, 255);
+      var b = clamp(Math.round(colors[k * 3 + 2] * 255), 0, 255);
+      fallbackColors[k] = "rgb(" + r + "," + g + "," + b + ")";
+    }
+  }
+  if (!glReady) {
+    fallbackCanvas = document.createElement("canvas");
+    fallbackCanvas.className = "layer";
+    fallbackCanvas.style.zIndex = "2";
+    fallbackCanvas.setAttribute("aria-hidden", "true");
+    glCanvas.parentNode.insertBefore(fallbackCanvas, glCanvas.nextSibling);
+    glCanvas.style.display = "none";
+    fallbackCtx = fallbackCanvas.getContext("2d");
+    buildFallbackColors();
+  }
+  glCanvas.addEventListener("webglcontextlost", function (e) {
+    e.preventDefault();
+    glReady = false;
+  });
+  glCanvas.addEventListener("webglcontextrestored", function () {
+    if (initGL() && fallbackCanvas) {
+      fallbackCanvas.style.display = "none";
+      glCanvas.style.display = "";
+      fallbackCtx = null;
+    }
+    resize();
+  });
+  function drawFallback2D(aspect, fit) {
+    var ctx = fallbackCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.55;
+    var cy = Math.cos(rotY), sy = Math.sin(rotY);
+    var cx = Math.cos(rotX), sx = Math.sin(rotX);
+    var sizeScale = clamp(viewH / 820, 0.72, 1.3) * (7.2 / dist);
+    var offsetY = aspect < 0.72 ? 0.06 : -0.02;
+    for (var k = 0; k < drawCount; k++) {
+      var x0 = treePos[k * 3], y0 = treePos[k * 3 + 1], z0 = treePos[k * 3 + 2];
+      var h = clamp((y0 + 2.7) / 5.9, 0, 1);
+      var p = clamp(progress * 1.62 - (h * 0.38 + seeds[k] * 0.24), 0, 1);
+      p = p * p * (3 - 2 * p);
+      var x = lerp(scatterPos[k * 3], x0, p);
+      var y = lerp(scatterPos[k * 3 + 1], y0, p);
+      var z = lerp(scatterPos[k * 3 + 2], z0, p);
+      var swirl = (1 - p) * (2.2 + seeds[k] * 2.4);
+      var cs = Math.cos(swirl), sn = Math.sin(swirl);
+      var tx = cs * x + sn * z; z = -sn * x + cs * z; x = tx;
+      tx = cy * x + sy * z; z = -sy * x + cy * z; x = tx;
+      var ty = cx * y + sx * z; z = -sx * y + cx * z; y = ty;
+      var persp = dist / Math.max(dist - z, 1.5);
+      var px = (x * fit / aspect * persp * 0.5 + 0.5) * viewW;
+      var py = (0.5 - (y * fit + offsetY) * persp * 0.5) * viewH;
+      if (px < -4 || px > viewW + 4 || py < -4 || py > viewH + 4) continue;
+      var s = Math.max(1, sizes[k] * sizeScale * persp * 0.9);
+      ctx.fillStyle = fallbackColors[k];
+      ctx.fillRect(px - s / 2, py - s / 2, s, s);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
   }
 
   /* ---------- stars & snow (2D) ---------- */
@@ -807,7 +910,9 @@
   function resize() {
     viewW = window.innerWidth; viewH = window.innerHeight;
     dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.8 : 2);
-    [glCanvas, starCanvas, snowCanvas].forEach(function (c) {
+    var layers = [glCanvas, starCanvas, snowCanvas];
+    if (fallbackCanvas) layers.push(fallbackCanvas);
+    layers.forEach(function (c) {
       c.width = Math.round(viewW * dpr);
       c.height = Math.round(viewH * dpr);
     });
@@ -851,7 +956,7 @@
   function gather() {
     gathered = true;
     burstBtn.textContent = "✦ 散开粒子";
-    tweenProgress(1, 3300, function () {
+    tweenProgress(1, 2800, function () {
       flare = 1;
       wishIdx++;
       setWish();
@@ -886,6 +991,7 @@
       colorFrom.set(colors);
       fillColors(colorTo, scheme);
       colorAnim = 0;
+      if (fallbackCtx) { colors.set(colorTo); colorAnim = 1; buildFallbackColors(); }
     });
   });
 
@@ -1068,13 +1174,14 @@
     lastFrame = now;
     var time = (now - startTime) / 1000;
 
-    /* adaptive quality: trim drawn particles if the device struggles */
+    /* adaptive quality: only trim under severe, sustained jank
+       (well under 25fps for seconds), never as a starting tier */
     frameCost = frameCost * 0.94 + dt * 0.06;
     adaptCooldown -= dt;
-    if (frameCost > 27 && drawCount > N * 0.45 && adaptCooldown <= 0 && time > 4) {
-      drawCount = Math.max(Math.floor(N * 0.45), Math.floor(drawCount * 0.85));
-      adaptCooldown = 2500;
-      frameCost = 18;
+    if (frameCost > 42 && drawCount > N * 0.5 && adaptCooldown <= 0 && time > 7) {
+      drawCount = Math.max(Math.floor(N * 0.5), Math.floor(drawCount * 0.8));
+      adaptCooldown = 4000;
+      frameCost = 24;
       showCount();
     }
 
@@ -1092,7 +1199,7 @@
       colorAnim = Math.min(1, colorAnim + dt / 550);
       var ce = easeInOut(colorAnim);
       for (var k = 0; k < N * 3; k++) colors[k] = lerp(colorFrom[k], colorTo[k], ce);
-      if (gl && colorBuffer) {
+      if (glReady && colorBuffer) {
         gl.bindBuffer(gl.ARRAY_BUFFER, colorBuffer);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, colors);
       }
@@ -1107,9 +1214,9 @@
     rotX += (rotXTarget - rotX) * 0.075;
     dist += (distTarget - dist) * 0.08;
 
-    if (gl) {
-      var aspect = viewW / Math.max(viewH, 1);
-      var fit = Math.min(0.225, aspect * 0.37) * (7.2 / dist);
+    var aspect = viewW / Math.max(viewH, 1);
+    var fit = Math.min(0.225, aspect * 0.37) * (7.2 / dist);
+    if (glReady) {
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform1f(uni.uProgress, progress);
       gl.uniform1f(uni.uTime, time);
@@ -1123,6 +1230,8 @@
       gl.uniform1f(uni.uFlare, flare);
       gl.uniform1f(uni.uOffsetY, aspect < 0.72 ? 0.06 : -0.02);
       gl.drawArrays(gl.POINTS, 0, drawCount);
+    } else if (fallbackCtx) {
+      drawFallback2D(aspect, fit);
     }
 
     if (snowOn) {
@@ -1145,7 +1254,7 @@
   requestAnimationFrame(frame);
 
   /* opening: stardust spirals in and gathers into the tree */
-  setTimeout(gather, reduced ? 150 : 650);
+  setTimeout(gather, reduced ? 150 : 300);
 })();
 </script>
 </body>
